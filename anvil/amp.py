@@ -23,7 +23,7 @@ import threading
 
 import numpy as np
 
-from .autograd import is_grad_enabled
+from .autograd import Function, is_grad_enabled
 from .backend import xp_of
 from .tensor import Tensor
 
@@ -66,6 +66,10 @@ def cast(t, dtype=None):
     dtype = np.dtype(dtype or s.dtype)
     if t.dtype == dtype or not np.issubdtype(t.dtype, np.floating):
         return t
+    flat = getattr(t, "_flat", None)
+    if flat is not None and dtype == np.float16:
+        # A flattened parameter: its fp16 shadow is kept current by the optimizer, no cast needed.
+        return _Shadow.apply(t, shadow=flat.shadow_view(t))
     if t.is_leaf and t.requires_grad and s.depth and is_grad_enabled():
         key = (id(t), dtype.str)
         hit = s.cache.get(key)
@@ -75,6 +79,19 @@ def cast(t, dtype=None):
         s.cache[key] = (t, out)
         return out
     return t.astype(dtype)
+
+
+class _Shadow(Function):
+    """The fp16 shadow of an fp32 parameter. The gradient passes through unchanged (fp16):
+    accumulating it into the fp32 gradient buffer converts it on the fly."""
+
+    @staticmethod
+    def forward(ctx, p, shadow=None):
+        return shadow
+
+    @staticmethod
+    def backward(ctx, g):
+        return (g,)
 
 
 def maybe_cast(*tensors):

@@ -68,7 +68,8 @@ class AdamW:
         norm, coef, found_inf = k.step_coef(k.sumsq(self.flat.grad), inv_scale, max_grad_norm or 0.0)
         b1, b2 = self.betas
         k.adamw_(self.flat.data, self.flat.grad, self.m, self.v, self._t, coef, found_inf, self.lr, b1, b2,
-                 self.eps, self.weight_decay, self.n_decay)
+                 self.eps, self.weight_decay, self.n_decay,
+                 shadow=self.flat.shadow if self.flat.shadow_valid else None)
         if scaler is not None:
             scaler.found_inf = found_inf
         self.last_grad_norm = norm

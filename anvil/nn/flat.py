@@ -9,6 +9,12 @@ into `grads`. The autograd engine accumulates leaf gradients in place, so the
 backward pass writes directly into the flat buffer; zeroing all gradients is
 one memset, the global gradient norm one reduction, and an AdamW step over the
 whole model one kernel.
+
+For mixed precision the buffer also keeps an fp16 "shadow" copy of the
+weights, which the AdamW kernel rewrites in the same pass that updates the
+fp32 masters. Autocast then hands out views of the shadow instead of casting
+every weight at every step, and their fp16 gradients are added straight into
+the fp32 gradient buffer.
 """
 
 from __future__ import annotations
@@ -41,6 +47,26 @@ class FlatParameters:
             view[...] = p.data
             p.data = view
             p._grad = self.grad[a:b].reshape(p.shape)
+            if hasattr(p, "_flat_range"):
+                p._flat = self
+                p._flat_range = (a, b)
+        self.shadow = None          # fp16 copy of `data`, created on first use
+        self.shadow_valid = False
+
+    def invalidate_shadow(self):
+        """Call after changing parameter values outside the optimizer."""
+        self.shadow_valid = False
+
+    def shadow_view(self, p):
+        """p's values in fp16, as a view into the shadow buffer (refreshed if stale)."""
+        if self.shadow is None:
+            self.shadow = self.data.astype(np.float16)
+            self.shadow_valid = True
+        elif not self.shadow_valid:
+            self.shadow[...] = self.data
+            self.shadow_valid = True
+        a, b = p._flat_range
+        return self.shadow[a:b].reshape(p.shape)
 
     @property
     def numel(self):

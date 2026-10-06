@@ -17,8 +17,9 @@ Two implementations behind `attention(..., impl=)`:
           never materialises S or P, keeping only the row log-sum-exp; the
           backward pass recomputes P block by block. Memory is linear in T.
 
-"auto" picks flash when its kernel supports the shapes (fp16/fp32 on the GPU,
-no dropout on the probabilities) and math otherwise.
+"auto" picks flash when its kernel supports the inputs (fp16 on the GPU, head
+dimension 16, 32 or 64) and math otherwise. Both apply dropout to the
+probabilities with the same counter-based mask, so they agree even then.
 """
 
 from __future__ import annotations
@@ -29,7 +30,7 @@ import numpy as np
 
 from .. import random as arandom
 from ..autograd import Function
-from ..backend import xp_of
+from ..backend import device_of, to_device, xp_of
 from . import _cuda
 from .dropout import masked_scale
 
@@ -140,31 +141,116 @@ def _probs_bwd(P, dPd, scale, key, p):
     return (Pf * (dPf - (dPf * Pf).sum(axis=-1, keepdims=True)) * scale).astype(P.dtype)
 
 
+def math_forward(q, k, v, causal, dropout_p, scale):
+    """Returns (y, state for math_backward)."""
+    key = arandom.next_key() if dropout_p > 0 else 0
+    s = q @ _swap(k)
+    P, Pd = _probs(_cuda.contiguous(s) if _cuda.use_cuda(s) else s, scale, causal, key, dropout_p)
+    del s
+    y = Pd @ v
+    return y, (q, k, v, P, scale, key, dropout_p)
+
+
+def math_backward(state, g, needs=(True, True, True)):
+    q, k, v, P, scale, key, p = state
+    g = g.astype(v.dtype, copy=False)
+    Pd = masked_scale(P, key, p) if p > 0 else P
+    dv = _swap(Pd) @ g if needs[2] else None
+    del Pd
+    dS = _probs_bwd(P, g @ _swap(v), scale, key, p)
+    dq = dS @ k if needs[0] else None
+    dk = _swap(dS) @ q if needs[1] else None
+    return dq, dk, dv
+
+
 class AttentionMath(Function):
     @staticmethod
     def forward(ctx, q, k, v, causal=True, dropout_p=0.0, scale=None):
         scale = 1.0 / math.sqrt(q.shape[-1]) if scale is None else scale
-        key = arandom.next_key() if dropout_p > 0 else 0
-        s = q @ _swap(k)
-        P, Pd = _probs(_cuda.contiguous(s) if _cuda.use_cuda(s) else s, scale, causal, key, dropout_p)
-        del s
-        y = Pd @ v
-        ctx.save(q, k, v, P)
-        ctx.extra.update(scale=scale, key=key, p=dropout_p)
+        y, state = math_forward(q, k, v, causal, dropout_p, scale)
+        ctx.extra["state"] = state
         return y
 
     @staticmethod
     def backward(ctx, g):
-        q, k, v, P = ctx.saved
+        return math_backward(ctx.extra["state"], g, ctx.needs)
+
+
+class SelfAttentionQKV(Function):
+    """Causal self-attention straight from the fused projection output.
+
+    qkv: (B, T, 3C) laid out as [q | k | v], each C = H * D split into heads.
+    Returns y: (B, T, C) with the heads merged - so the split, the transposes to
+    (B, H, T, D) and back, and the concatenation of dq, dk, dv in the backward
+    pass are all folded into this one operation. With RoPE tables, q and k are
+    rotated on the way in (and the gradients rotated back).
+    """
+
+    @staticmethod
+    def forward(ctx, qkv, cos=None, sin=None, n_head=1, causal=True, dropout_p=0.0, impl="auto"):
+        from . import rope as rope_k
+
+        xp = xp_of(qkv)
+        B, T, C3 = qkv.shape
+        C = C3 // 3
+        D = C // n_head
+        scale = 1.0 / math.sqrt(D)
+        heads = qkv.reshape(B, T, 3, n_head, D)
+        q, k, v = (heads[:, :, i].transpose(0, 2, 1, 3) for i in range(3))     # strided views (B, H, T, D)
+        if cos is not None:
+            dev = device_of(qkv)
+            cos, sin = to_device(cos[:T], dev), to_device(sin[:T], dev)
+            q, k = rope_k._apply(q, cos, sin, 1.0), rope_k._apply(k, cos, sin, 1.0)
+        use_flash = impl in ("flash", "auto") and flash_supported(q, k, v, dropout_p)
+        if impl == "flash" and not use_flash:
+            raise ValueError(_FLASH_REQUIREMENTS)
+        ctx.extra.update(flash=use_flash, shape=(B, T, n_head, D), rope=(cos, sin))
+        if use_flash:
+            from . import flash_attention
+
+            # The kernel writes each head straight into its slot of the (B, T, C) output.
+            y = xp.empty((B, T, C), qkv.dtype)
+            _, ctx.extra["state"] = flash_attention.forward(q, k, v, causal, scale,
+                                                            out=y.reshape(B, T, n_head, D).transpose(0, 2, 1, 3),
+                                                            dropout_p=dropout_p)
+            return y
+        q, k, v = (xp.ascontiguousarray(t) for t in (q, k, v))
+        y, ctx.extra["state"] = math_forward(q, k, v, causal, dropout_p, scale)
+        return xp.ascontiguousarray(y.transpose(0, 2, 1, 3)).reshape(B, T, C)
+
+    @staticmethod
+    def backward(ctx, g):
+        from . import rope as rope_k
+
         e = ctx.extra
-        g = g.astype(v.dtype, copy=False)
-        Pd = masked_scale(P, e["key"], e["p"]) if e["p"] > 0 else P
-        dv = _swap(Pd) @ g if ctx.needs[2] else None
-        del Pd
-        dS = _probs_bwd(P, g @ _swap(v), e["scale"], e["key"], e["p"])
-        dq = dS @ k if ctx.needs[0] else None
-        dk = _swap(dS) @ q if ctx.needs[1] else None
-        return dq, dk, dv
+        B, T, H, D = e["shape"]
+        xp = xp_of(g)
+        gh = g.reshape(B, T, H, D).transpose(0, 2, 1, 3)
+        cos, sin = e["rope"]
+        if e["flash"] and cos is None:
+            from . import flash_attention
+
+            # dq, dk, dv are written by the kernels straight into their slots of dqkv.
+            dqkv = xp.empty((B, T, 3, H, D), dtype=np.float16)
+            slots = [dqkv[:, :, i].transpose(0, 2, 1, 3) for i in range(3)]
+            flash_attention.backward(e["state"], gh, *slots)
+            return dqkv.reshape(B, T, 3 * H * D), None, None
+        if e["flash"]:
+            from . import flash_attention
+
+            dq, dk, dv = flash_attention.backward(e["state"], gh)
+        else:
+            dq, dk, dv = math_backward(e["state"], xp.ascontiguousarray(gh))
+        if cos is not None:
+            dq, dk = rope_k._apply(dq, cos, sin, -1.0), rope_k._apply(dk, cos, sin, -1.0)
+        dqkv = xp.empty((B, T, 3, H, D), dtype=dq.dtype)
+        for i, d in enumerate((dq, dk, dv)):
+            dqkv[:, :, i] = d.transpose(0, 2, 1, 3)
+        return dqkv.reshape(B, T, 3 * H * D), None, None
+
+
+_FLASH_REQUIREMENTS = ("flash attention needs fp16 CUDA tensors (autocast), head_dim 16, 32 or 64 "
+                       "and 16-byte aligned rows")
 
 
 def flash_supported(q, k, v, dropout_p):
@@ -181,6 +267,6 @@ def attention(q, k, v, causal=True, dropout_p=0.0, scale=None, impl="auto"):
         from . import flash_attention
 
         if not flash_supported(q.data, k.data, v.data, dropout_p):
-            raise ValueError("flash attention needs fp16/fp32 CUDA tensors, head_dim <= 128 and no dropout")
-        return flash_attention.FlashAttention.apply(q, k, v, causal=causal, scale=scale)
+            raise ValueError(_FLASH_REQUIREMENTS)
+        return flash_attention.FlashAttention.apply(q, k, v, causal=causal, scale=scale, dropout_p=dropout_p)
     return AttentionMath.apply(q, k, v, causal=causal, dropout_p=dropout_p, scale=scale)

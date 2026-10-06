@@ -497,7 +497,7 @@ class Linear(Function):
         g2 = g.reshape(-1, g.shape[-1])
         gx = (g2 @ w).reshape(*e["lead"], w.shape[1]) if ctx.needs[0] else None
         gw = g2.T @ x2 if ctx.needs[1] else None
-        gb = g2.sum(axis=0) if e["has_b"] and ctx.needs[2] else None
+        gb = g2.sum(axis=0, dtype=np.float32 if g2.dtype == np.float16 else None) if e["has_b"] and ctx.needs[2] else None
         return gx, gw, gb
 
 
@@ -651,6 +651,15 @@ def scaled_dot_product_attention(q, k, v, causal=True, dropout_p=0.0, scale=None
     from .kernels import attention as a
 
     return a.attention(q, k, v, causal=causal, dropout_p=dropout_p, scale=scale, impl=impl)
+
+
+def self_attention_qkv(qkv, n_head, causal=True, dropout_p=0.0, rope_tables=None, impl="auto"):
+    """Multi-head self-attention from a fused (B, T, 3C) q|k|v projection; returns (B, T, C)."""
+    from .kernels import attention as a
+
+    cos, sin = rope_tables if rope_tables is not None else (None, None)
+    return a.SelfAttentionQKV.apply(qkv, _arr(cos), _arr(sin), n_head=n_head, causal=causal, dropout_p=dropout_p,
+                                    impl=impl)
 
 
 def rope(x, cos, sin):

@@ -152,9 +152,9 @@ def run_backward(root, grad, retain_graph=False):
         for t, ig, need in zip(node.inputs, in_grads, node.ctx.needs):
             if t is None or ig is None or not need:
                 continue
-            if ig.dtype != t.data.dtype:
-                ig = ig.astype(t.data.dtype)  # a gradient has its input's dtype (mixed-precision graphs)
             if t._node is not None:
+                if ig.dtype != t.data.dtype:
+                    ig = ig.astype(t.data.dtype)  # a gradient has its input's dtype (mixed precision)
                 key = id(t._node)
                 prev = grads.get(key)
                 grads[key] = ig if prev is None else prev + ig

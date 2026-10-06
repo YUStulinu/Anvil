@@ -145,3 +145,30 @@ def test_graph_is_freed_after_backward():
     y.backward()
     with pytest.raises(RuntimeError):
         y.backward()
+
+
+@pytest.mark.parametrize("use_rope", [False, True])
+def test_self_attention_qkv_matches_composed_ops(use_rope):
+    """The fused qkv attention against the same computation built from basic operations."""
+    B, T, H, D = 2, 5, 2, 4
+    C = H * D
+    ang = np.outer(np.arange(T), 1.0 / 10000 ** (np.arange(0, D, 2) / D))
+    tables = (np.cos(ang), np.sin(ang)) if use_rope else None
+
+    def composed(qkv):
+        q, k, v = qkv.split(C, dim=2)
+        q, k, v = (t.reshape(B, T, H, D).transpose(1, 2) for t in (q, k, v))
+        if use_rope:
+            q, k = F.rope(q, *tables), F.rope(k, *tables)
+        y = F.scaled_dot_product_attention(q, k, v, causal=True, impl="math")
+        return y.transpose(1, 2).reshape(B, T, C)
+
+    x = rng.standard_normal((B, T, 3 * C))
+    gradcheck(lambda a: F.self_attention_qkv(a, H, rope_tables=tables, impl="math"), x)
+    a = anvil.tensor(x, requires_grad=True)
+    b = anvil.tensor(x, requires_grad=True)
+    ya, yb = F.self_attention_qkv(a, H, rope_tables=tables, impl="math"), composed(b)
+    np.testing.assert_allclose(ya.numpy(), yb.numpy(), atol=1e-12)
+    ya.sum().backward()
+    yb.sum().backward()
+    np.testing.assert_allclose(a.grad.numpy(), b.grad.numpy(), atol=1e-12)

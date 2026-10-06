@@ -114,14 +114,12 @@ class Tensor:
     def _accumulate(self, g):
         """Adds g into this leaf's gradient - in place, so a gradient that is a view into
         a flat buffer (see nn.Module.flatten_parameters) keeps writing into the buffer."""
-        if g.dtype != self.data.dtype:
-            g = g.astype(self.data.dtype)
         if g.shape != self.data.shape:
             g = xp_of(g).broadcast_to(g, self.data.shape)
         if self._grad is None:
-            self._grad = g.copy()
+            self._grad = g.astype(self.data.dtype)    # always a fresh array
         else:
-            self._grad += g
+            self._grad += g                           # converts e.g. fp16 -> fp32 inside the add kernel
 
     def zero_grad(self):
         self._grad = None

@@ -47,8 +47,8 @@ if cp is not None:
 
     _adamw = cp.ElementwiseKernel(
         "raw float32 g, raw float32 coef, raw float32 found_inf, raw float32 bc1, raw float32 bc2, "
-        "float32 lr, float32 beta1, float32 beta2, float32 eps, float32 wd, int64 n_decay",
-        "float32 p, float32 m, float32 v",
+        "float32 lr, float32 beta1, float32 beta2, float32 eps, float32 wd, int64 n_decay, int32 has_shadow",
+        "float32 p, float32 m, float32 v, raw float16 shadow",
         r"""
         if (found_inf[0] == 0.f) {
             const float gi = g[i] * coef[0];
@@ -58,6 +58,7 @@ if cp is not None:
             const float v_hat = v / bc2[0];
             if (i < n_decay) p *= 1.f - lr * wd;
             p -= lr * m_hat / (sqrtf(v_hat) + eps);
+            if (has_shadow) shadow[i] = (float16)p;
         }
         """, "anvil_adamw")
 
@@ -82,15 +83,17 @@ def step_coef(ss, inv_scale, max_norm):
     return n, np.asarray(0.0 if bad else inv_scale * clip, np.float32), np.asarray(float(bad), np.float32)
 
 
-def adamw_(p, g, m, v, t, coef, found_inf, lr, beta1, beta2, eps, wd, n_decay):
+def adamw_(p, g, m, v, t, coef, found_inf, lr, beta1, beta2, eps, wd, n_decay, shadow=None):
     """One AdamW step in place over flat buffers; elements [0, n_decay) get weight decay.
-    `t` is the step counter, a 0-d float32 device array advanced only by applied steps."""
+    `t` is the step counter, a 0-d float32 device array advanced only by applied steps.
+    `shadow`, an fp16 copy of p, is updated in the same pass."""
     if cp is not None and isinstance(p, cp.ndarray):
         bc1 = cp.empty((), np.float32)
         bc2 = cp.empty((), np.float32)
         _advance(found_inf, np.float32(beta1), np.float32(beta2), t, bc1, bc2)
         _adamw(g, coef, found_inf, bc1, bc2, np.float32(lr), np.float32(beta1), np.float32(beta2),
-               np.float32(eps), np.float32(wd), np.int64(n_decay), p, m, v)
+               np.float32(eps), np.float32(wd), np.int64(n_decay),
+               np.int32(shadow is not None), p, m, v, shadow if shadow is not None else cp.empty(1, np.float16))
         return
     if float(found_inf) != 0.0:
         return
@@ -104,3 +107,5 @@ def adamw_(p, g, m, v, t, coef, found_inf, lr, beta1, beta2, eps, wd, n_decay):
     if n_decay:
         p[:n_decay] *= 1 - lr * wd
     p -= lr * (m / bc1) / (np.sqrt(v / bc2) + eps)
+    if shadow is not None:
+        shadow[...] = p

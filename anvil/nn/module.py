@@ -24,10 +24,12 @@ from ..tensor import Tensor
 class Parameter(Tensor):
     """A tensor that is a trainable parameter of a Module (requires_grad=True)."""
 
-    __slots__ = ()
+    __slots__ = ("_flat", "_flat_range")
 
     def __init__(self, data, requires_grad=True):
         super().__init__(data, requires_grad=requires_grad)
+        self._flat = None          # the FlatParameters holding it, once flattened
+        self._flat_range = None
 
     def __repr__(self):
         return "Parameter containing:\n" + super().__repr__()
@@ -156,6 +158,8 @@ class Module:
                 raise ValueError(f"{name}: shape {tuple(value.shape)} does not match {p.shape}")
             # Write into the existing array, so flat-buffer views stay valid.
             p.data[...] = to_device(value.astype(p.dtype), p.device)
+            if getattr(p, "_flat", None) is not None:
+                p._flat.invalidate_shadow()
         return self
 
     # ---- calling -------------------------------------------------------------------------------------

@@ -126,11 +126,59 @@ def test_rope(dtype):
 
 @pytest.mark.parametrize("dtype", DTYPES)
 @pytest.mark.parametrize("causal", [True, False])
-@pytest.mark.parametrize("impl", ["math"])
-def test_attention(dtype, causal, impl):
+def test_attention_math(dtype, causal):
     q, k, v = (rng.standard_normal((2, 3, 70, 32)) for _ in range(3))
-    compare(lambda a, b, c: F.scaled_dot_product_attention(a, b, c, causal=causal, impl=impl), [q, k, v], dtype,
+    compare(lambda a, b, c: F.scaled_dot_product_attention(a, b, c, causal=causal, impl="math"), [q, k, v], dtype,
             scale_tol=2)
+
+
+def _flash_or_math(a):
+    """The kernel under test on the GPU; the float64 reference on the CPU uses the math path."""
+    return "flash" if a.device.type == "cuda" else "math"
+
+
+@pytest.mark.parametrize("causal", [True, False])
+@pytest.mark.parametrize("shape", [(2, 3, 70, 64), (1, 2, 256, 64), (2, 1, 33, 32), (1, 2, 17, 16), (1, 1, 1, 64)])
+def test_flash_attention(causal, shape):
+    q, k, v = (rng.standard_normal(shape) for _ in range(3))
+    compare(lambda a, b, c: F.scaled_dot_product_attention(a, b, c, causal=causal, impl=_flash_or_math(a)), [q, k, v],
+            np.float16, scale_tol=2)
+
+
+def test_flash_attention_cross_lengths():
+    """Fewer queries than keys (bottom-right aligned causal mask, as with a KV cache)."""
+    q = rng.standard_normal((1, 2, 20, 64))
+    k, v = (rng.standard_normal((1, 2, 90, 64)) for _ in range(2))
+    compare(lambda a, b, c: F.scaled_dot_product_attention(a, b, c, causal=True, impl=_flash_or_math(a)), [q, k, v],
+            np.float16, scale_tol=2)
+
+
+def test_flash_dropout_matches_math():
+    """With dropout on the probabilities, flash and math draw the same mask: same output and gradients."""
+    q, k, v = (rng.standard_normal((2, 2, 40, 64)).astype(np.float16) for _ in range(3))
+    g = rng.standard_normal((2, 2, 40, 64)).astype(np.float16)
+    res = []
+    for impl in ("math", "flash"):
+        anvil.manual_seed(11)
+        ts = [anvil.tensor(a, device="cuda", requires_grad=True) for a in (q, k, v)]
+        y = F.scaled_dot_product_attention(*ts, dropout_p=0.3, impl=impl)
+        y.backward(anvil.tensor(g, device="cuda"))
+        res.append([y.numpy()] + [t.grad.numpy() for t in ts])
+    for a, b in zip(*res):
+        np.testing.assert_allclose(a.astype(np.float32), b.astype(np.float32), rtol=2e-2,
+                                   atol=4e-3 * np.abs(a).max())
+
+
+@pytest.mark.parametrize("impl", ["math", "flash"])
+@pytest.mark.parametrize("use_rope", [False, True])
+def test_self_attention_qkv(impl, use_rope):
+    B, T, H, D = 2, 50, 3, 64
+    ang = np.outer(np.arange(T), 1.0 / 10000 ** (np.arange(0, D, 2) / D)).astype(np.float32)
+    tables = (np.cos(ang), np.sin(ang)) if use_rope else None
+    x = rng.standard_normal((B, T, 3 * H * D))
+    compare(lambda a: F.self_attention_qkv(a, H, rope_tables=tables,
+                                           impl=impl if a.device.type == "cuda" else "math"),
+            [x], np.float16, scale_tol=2)
 
 
 @pytest.mark.parametrize("dtype", DTYPES)
