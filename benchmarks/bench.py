@@ -6,13 +6,16 @@ Training throughput and memory: Anvil against PyTorch on Kindling's GPT.
 Every configuration trains Kindling's model (6 layers, d_model 384, 256-token
 context, batch 32, dropout 0.1) for --steps steps after a warm-up and reports
 tokens per second and peak GPU memory held by tensors. PyTorch runs Kindling's
-own code (tinyllm) in a subprocess with its interpreter. Results go to
+own code (tinyllm) in a subprocess with its interpreter. The configurations
+run interleaved --repeats times and the best run of each is reported, which
+filters out interference from other programs using the GPU. Results go to
 runs/bench/results.json, a Markdown table and a bar chart.
 """
 
 from __future__ import annotations
 
 import argparse
+import gc
 import json
 import os
 import subprocess
@@ -61,6 +64,7 @@ class PeakTracker:
         return mem
 
     def reset(self):
+        gc.collect()          # models from earlier configurations (parameter <-> flat buffer cycles)
         self.pool.free_all_blocks()
         self.peak = self.pool.used_bytes()
 
@@ -146,6 +150,7 @@ def main():
     ap.add_argument("--kindling", default=os.path.normpath(os.path.join(ROOT, "..", "Kindling")))
     ap.add_argument("--steps", type=int, default=100)
     ap.add_argument("--warmup", type=int, default=10)
+    ap.add_argument("--repeats", type=int, default=3)
     ap.add_argument("--out", default="runs/bench")
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
@@ -153,13 +158,20 @@ def main():
 
     results = {}
     tracker = PeakTracker()
-    for name, cfg in ANVIL_CONFIGS:
-        results[name] = bench_anvil(data_dir, a.steps, a.warmup, tracker=tracker, **cfg)
-        print(f"{name:45s} {results[name]['tok_s'] / 1000:6.1f}k tok/s  {results[name]['peak_mem_mb']:6.0f} MB")
-    if a.torch_python:
-        for name, cfg in TORCH_CONFIGS:
-            results[name] = bench_torch(a.torch_python, a.kindling, a.steps + a.warmup, out_dir=a.out, **cfg)
-            print(f"{name:45s} {results[name]['tok_s'] / 1000:6.1f}k tok/s  {results[name]['peak_mem_mb']:6.0f} MB")
+
+    def keep_best(name, r):
+        print(f"{name:45s} {r['tok_s'] / 1000:6.1f}k tok/s  {r['peak_mem_mb']:6.0f} MB")
+        if name not in results or r["tok_s"] > results[name]["tok_s"]:
+            results[name] = r
+
+    for rep in range(a.repeats):
+        print(f"--- round {rep + 1}/{a.repeats}")
+        for name, cfg in ANVIL_CONFIGS:
+            keep_best(name, bench_anvil(data_dir, a.steps, a.warmup, tracker=tracker, **cfg))
+        if a.torch_python:
+            for name, cfg in TORCH_CONFIGS:
+                keep_best(name, bench_torch(a.torch_python, a.kindling, a.steps + a.warmup, out_dir=a.out, **cfg))
+    results = {n: results[n] for n, _ in ANVIL_CONFIGS + (TORCH_CONFIGS if a.torch_python else [])}
 
     with open(os.path.join(a.out, "results.json"), "w") as f:
         json.dump(results, f, indent=1)

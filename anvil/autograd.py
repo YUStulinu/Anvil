@@ -15,7 +15,10 @@ Design choices:
     leaves - no autograd bookkeeping on gradient arithmetic;
   - the walk is iterative, so deep graphs cannot overflow Python's stack;
   - a node drops what it saved as soon as its backward has run, so memory is
-    released during the backward pass, not after it.
+    released during the backward pass, not after it;
+  - a node does not hold its input tensors, only the graph edges (the node that
+    produced each input, or the leaf tensor itself): an intermediate result
+    stays alive only if some backward pass actually saved it.
 """
 
 from __future__ import annotations
@@ -66,14 +69,19 @@ class Context:
 
 
 class Node:
-    """A recorded operation: the Function, its context, and its tensor inputs."""
+    """A recorded operation: the Function, its context, and one edge per argument.
 
-    __slots__ = ("fn", "ctx", "inputs", "__weakref__")
+    An edge is the Node that produced the argument, the argument itself if it is
+    a leaf tensor that requires a gradient, or None.
+    """
 
-    def __init__(self, fn, ctx, inputs):
+    __slots__ = ("fn", "ctx", "edges", "dtypes", "__weakref__")
+
+    def __init__(self, fn, ctx, edges, dtypes):
         self.fn = fn
         self.ctx = ctx
-        self.inputs = inputs      # Tensors (or None for non-tensor arguments)
+        self.edges = edges
+        self.dtypes = dtypes      # each argument's dtype: gradients are converted to it
 
     def __repr__(self):
         return f"<{self.fn.__name__} node>"
@@ -107,8 +115,10 @@ class Function:
         out = cls.forward(ctx, *arrays, **kwargs)
         result = Tensor._wrap(out)
         if record:
+            edges = tuple((a._node if a._node is not None else a) if need else None for a, need in zip(args, needs))
+            dtypes = tuple(a.data.dtype if need else None for a, need in zip(args, needs))
             result.requires_grad = True
-            result._node = Node(cls, ctx, tuple(a if isinstance(a, Tensor) else None for a in args))
+            result._node = Node(cls, ctx, edges, dtypes)
         return result
 
 
@@ -125,9 +135,9 @@ def _toposort(root_node):
             continue
         visited.add(id(node))
         stack.append((node, True))
-        for t in node.inputs:
-            if t is not None and t._node is not None and id(t._node) not in visited:
-                stack.append((t._node, False))
+        for e in node.edges:
+            if isinstance(e, Node) and id(e) not in visited:
+                stack.append((e, False))
     order.reverse()  # outputs first
     return order
 
@@ -149,17 +159,17 @@ def run_backward(root, grad, retain_graph=False):
         in_grads = node.fn.backward(node.ctx, g)
         if not isinstance(in_grads, tuple):
             in_grads = (in_grads,)
-        for t, ig, need in zip(node.inputs, in_grads, node.ctx.needs):
-            if t is None or ig is None or not need:
+        for edge, ig, dtype in zip(node.edges, in_grads, node.dtypes):
+            if edge is None or ig is None:
                 continue
-            if t._node is not None:
-                if ig.dtype != t.data.dtype:
-                    ig = ig.astype(t.data.dtype)  # a gradient has its input's dtype (mixed precision)
-                key = id(t._node)
+            if isinstance(edge, Node):
+                if ig.dtype != dtype:
+                    ig = ig.astype(dtype)  # a gradient has its input's dtype (mixed precision)
+                key = id(edge)
                 prev = grads.get(key)
                 grads[key] = ig if prev is None else prev + ig
             else:
-                t._accumulate(ig)
+                edge._accumulate(ig)
         if not retain_graph:
             node.ctx.saved = None   # release the saved activations now, not when the graph dies
             node.ctx.extra = None

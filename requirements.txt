@@ -1,0 +1,7 @@
+numpy>=1.26
+# GPU: the CuPy wheel matching your CUDA toolkit, e.g. cupy-cuda12x or cupy-cuda13x
+cupy-cuda13x>=14
+# tests, parity check, benchmark plots
+pytest
+torch
+matplotlib

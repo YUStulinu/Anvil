@@ -61,7 +61,7 @@ def run_anvil(init_path, data_dir, steps, batch_size, precision, dropout, seed, 
     return losses, norms
 
 
-def plot(path, torch_losses, anvil_losses, title):
+def plot(path, torch_losses, anvil_losses, title, control=None):
     try:
         import matplotlib
 
@@ -80,9 +80,14 @@ def plot(path, torch_losses, anvil_losses, title):
     ax1.legend()
     ax1.grid(alpha=0.3)
     diff = np.abs(np.array(torch_losses) - np.array(anvil_losses))
-    ax2.semilogy(steps, np.maximum(diff, 1e-9))
+    ax2.semilogy(steps, np.maximum(diff, 1e-9), label="PyTorch vs Anvil", lw=1)
+    if control is not None:
+        cdiff = np.abs(np.array(torch_losses) - np.array(control))
+        ax2.semilogy(steps, np.maximum(cdiff, 1e-9), label="control: PyTorch vs PyTorch (SDPA attention)",
+                     lw=1, alpha=0.7)
+        ax2.legend(loc="upper left", fontsize=8)
     ax2.set_xlabel("step")
-    ax2.set_ylabel("|loss_torch - loss_anvil|")
+    ax2.set_ylabel("|loss difference| vs PyTorch")
     ax2.set_title("per-step difference")
     ax2.grid(alpha=0.3)
     fig.tight_layout()
@@ -102,6 +107,8 @@ def main():
     ap.add_argument("--max_steps", type=int, default=6000)
     ap.add_argument("--attn_impl", default="auto")
     ap.add_argument("--out", default="runs/parity")
+    ap.add_argument("--control", action="store_true",
+                    help="also run PyTorch with SDPA attention: how far two PyTorch runs drift apart")
     a = ap.parse_args()
 
     out = os.path.join(a.out, f"{a.precision}")
@@ -115,6 +122,14 @@ def main():
     with open(os.path.join(torch_dir, "losses.json")) as f:
         ref = json.load(f)
 
+    control = None
+    if a.control:
+        cdir = os.path.join(out, "torch_sdpa")
+        subprocess.run(cmd[:cmd.index("--out") + 1] + [cdir] + cmd[cmd.index("--out") + 2:] + ["--attn_impl", "sdpa"],
+                       check=True)
+        with open(os.path.join(cdir, "losses.json")) as f:
+            control = json.load(f)["losses"]
+
     print("Anvil run ...")
     losses, norms = run_anvil(os.path.join(torch_dir, "init.npz"), os.path.join(a.kindling, "data"), a.steps,
                               a.batch_size, a.precision, a.dropout, a.seed, a.max_steps, a.attn_impl)
@@ -127,14 +142,21 @@ def main():
               "grad_norm_max_rel_diff": float(np.max(np.abs(np.array(ref["grad_norms"]) - np.array(norms))
                                                      / np.array(ref["grad_norms"]))),
               "torch_losses": ref["losses"], "anvil_losses": losses}
+    if control is not None:
+        cdiff = np.abs(t - np.array(control))
+        report.update(control_max_abs_diff=float(cdiff.max()), control_mean_abs_diff=float(cdiff.mean()),
+                      control_losses=control)
     with open(os.path.join(out, "parity.json"), "w") as f:
         json.dump(report, f)
     for i in [0, 1, 2, 5, 10, 50, 100, 200, a.steps - 1]:
         if i < a.steps:
             print(f"step {i:4d}  torch {t[i]:.6f}  anvil {n[i]:.6f}  |diff| {diff[i]:.2e}")
     print(f"max |diff| {diff.max():.2e}   mean |diff| {diff.mean():.2e}")
+    if control is not None:
+        print(f"control (PyTorch vs PyTorch-SDPA): max |diff| {report['control_max_abs_diff']:.2e}   "
+              f"mean |diff| {report['control_mean_abs_diff']:.2e}")
     plot(os.path.join(out, "parity.png"), ref["losses"], losses,
-         f"Kindling GPT, {a.precision}, dropout {a.dropout}: same init, same batches")
+         f"Kindling GPT, {a.precision}, dropout {a.dropout}: same init, same batches", control)
 
 
 if __name__ == "__main__":

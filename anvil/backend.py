@@ -7,13 +7,18 @@ the CUDA kernels in anvil/kernels have a NumPy twin that is both the CPU
 implementation and the reference the tests compare the kernel against.
 
 CuPy is optional: without it (or without a GPU) everything runs on the CPU.
+Setting ANVIL_DISABLE_CUDA=1 forces the CPU path even when a GPU is present.
 """
 
 from __future__ import annotations
 
+import os
+
 import numpy as np
 
 try:  # pragma: no cover - depends on the machine
+    if os.environ.get("ANVIL_DISABLE_CUDA", "") not in ("", "0"):
+        raise ImportError("CUDA disabled by ANVIL_DISABLE_CUDA")
     import cupy as cp
 
     try:

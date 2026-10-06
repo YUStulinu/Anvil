@@ -1,0 +1,56 @@
+{
+ "Anvil fp16, flash attention": {
+  "tok_s": 91625.5797188603,
+  "ms_per_step": 89.40734699999666,
+  "peak_mem_mb": 1174.53271484375,
+  "final_loss": 6.780777454376221
+ },
+ "Anvil fp16, math attention": {
+  "tok_s": 65225.837056019394,
+  "ms_per_step": 125.59440199999699,
+  "peak_mem_mb": 1317.40771484375,
+  "final_loss": 6.802033424377441
+ },
+ "Anvil fp16, flash + checkpointing": {
+  "tok_s": 70121.99292250584,
+  "ms_per_step": 116.82497400000102,
+  "peak_mem_mb": 596.65771484375,
+  "final_loss": 6.784848690032959
+ },
+ "Anvil fp32": {
+  "tok_s": 34098.915309008844,
+  "ms_per_step": 240.24224599999798,
+  "peak_mem_mb": 2212.91064453125,
+  "final_loss": 6.916828632354736
+ },
+ "PyTorch fp16, Kindling (manual attention)": {
+  "framework": "torch 2.11.0+cu128",
+  "precision": "fp16",
+  "dropout": 0.1,
+  "losses": [],
+  "grad_norms": [],
+  "tok_s": 45952.52228734191,
+  "peak_mem_mb": 2629.6376953125,
+  "ms_per_step": 178.27095428571434
+ },
+ "PyTorch fp16, Kindling + SDPA": {
+  "framework": "torch 2.11.0+cu128",
+  "precision": "fp16",
+  "dropout": 0.1,
+  "losses": [],
+  "grad_norms": [],
+  "tok_s": 58198.23209879398,
+  "peak_mem_mb": 2129.3876953125,
+  "ms_per_step": 140.7602895238077
+ },
+ "PyTorch fp32, Kindling (manual attention)": {
+  "framework": "torch 2.11.0+cu128",
+  "precision": "fp32",
+  "dropout": 0.1,
+  "losses": [],
+  "grad_norms": [],
+  "tok_s": 27396.84673620257,
+  "peak_mem_mb": 3381.69873046875,
+  "ms_per_step": 299.0125133333311
+ }
+}
