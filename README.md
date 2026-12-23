@@ -251,3 +251,7 @@ After later changes: `git add -A && git commit -m "..." && git push`.
 ## License
 
 MIT
+
+---
+
+[Commit history](https://github.com/YUStulinu/Anvil/commits/main/) · [Contributors](https://github.com/YUStulinu/Anvil/graphs/contributors)
